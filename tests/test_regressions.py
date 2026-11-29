@@ -27,6 +27,7 @@ from unittest import mock
 from agent import cli
 from agent.context import Budget
 from agent.events import EventLogCorrupted, EventType
+from agent.fsutil import sha256_text
 from agent.llm import (LLMError, LLMResponse, OpenAICompatProvider, ProtocolCheckingProvider,
                        ProtocolError, ScriptedProvider, SimulatedCrash, protocol_errors,
                        tool_call)
@@ -455,49 +456,135 @@ class TestSummaryPosition(unittest.TestCase):
         self.assertEqual(provider.violations, [])
 
 
-class TestEditFileIdempotent(unittest.TestCase):
-    def _edit(self, ws: Path, old: str, new: str):
-        ctx = ToolContext(workspace=ws, approval=ApprovalGate.allow_all())
-        return default_registry(allow_bash=False).execute(
-            ToolCall("e", "edit_file", {"path": "f.txt", "old_string": old, "new_string": new}),
-            ctx)
+class TestEditFileSemantics(unittest.TestCase):
+    """编辑的成功判据必须是可观察的。
 
-    def _twice(self, initial: str, old: str, new: str):
+    旧实现从内容反推"是不是已经做过"：只要 `new` 已在文件里、且把 `new` 抹掉之后
+    `old` 不再出现，就报"已应用"。外部审查给出四类反例，其中两类会**静默成功而
+    文件根本没改**——模型带着这条假证据继续往下走。
+
+    现在的判据是：写入后回读逐字节比对；重放只认调用身份与后像指纹。两者都不猜。
+    """
+
+    def _edit(self, ws: Path, old: str, new: str, *, call_key: str | None = None,
+              replace_all: bool | None = None, session: Session | None = None):
+        ctx = ToolContext(workspace=ws, approval=ApprovalGate.allow_all(),
+                          call_key=call_key, session=session)
+        args = {"path": "f.txt", "old_string": old, "new_string": new}
+        if replace_all is not None:
+            args["replace_all"] = replace_all
+        return default_registry(allow_bash=False).execute(
+            ToolCall("e", "edit_file", args), ctx)
+
+    def test_typo_in_old_string_is_an_error_not_a_silent_success(self):
+        """文件里已经有 new 时，old 拼错不能报成功。"""
         with tempfile.TemporaryDirectory() as d:
             ws = Path(d)
-            (ws / "f.txt").write_text(initial, encoding="utf-8")
-            first, second = self._edit(ws, old, new), self._edit(ws, old, new)
-            return first, second, (ws / "f.txt").read_text(encoding="utf-8")
+            (ws / "f.txt").write_text("x = fixed\n", encoding="utf-8")
+            outcome = self._edit(ws, "fixd", "fixed")
+            content = (ws / "f.txt").read_text(encoding="utf-8")
+        self.assertFalse(outcome.ok)
+        self.assertIn("未找到", outcome.content)
+        self.assertEqual(content, "x = fixed\n")
 
-    def test_replaying_edit_whose_new_contains_old(self):
-        """修复前：foo → foo bar 重放一次会变成 foo bar bar。"""
-        first, second, content = self._twice("foo\n", "foo", "foo bar")
-        self.assertTrue(first.ok and second.ok)
+    def test_overlapping_old_and_new_actually_edits(self):
+        """`aaaa` 用 `aaa`→`aa`：旧实现静默不动却报"已应用"。
+
+        这里不断言报错——`str.count` 不重叠，所以它是一次合法替换。要断言的是
+        **文件真的变了**，而不是又一次"报成功、没动文件"。
+        """
+        with tempfile.TemporaryDirectory() as d:
+            ws = Path(d)
+            (ws / "f.txt").write_text("aaaa\n", encoding="utf-8")
+            outcome = self._edit(ws, "aaa", "aa")
+            content = (ws / "f.txt").read_text(encoding="utf-8")
+        self.assertTrue(outcome.ok, outcome.content)
+        self.assertNotIn("未重复写入", outcome.content)
+        self.assertEqual(content, "aaa\n")
+        self.assertIn("回读校验通过", outcome.content)
+
+    def test_empty_old_string_cannot_corrupt_the_file(self):
+        """空 old + replace_all 会把文件插成 `XaXbXcX`。"""
+        with tempfile.TemporaryDirectory() as d:
+            ws = Path(d)
+            (ws / "f.txt").write_text("abc\n", encoding="utf-8")
+            outcome = self._edit(ws, "", "X", replace_all=True)
+            content = (ws / "f.txt").read_text(encoding="utf-8")
+        self.assertFalse(outcome.ok)
+        self.assertEqual(content, "abc\n")
+
+    def test_crlf_files_keep_their_line_endings(self):
+        """旧实现读写都过 universal newlines，改一行会把整个文件变成 LF。"""
+        with tempfile.TemporaryDirectory() as d:
+            ws = Path(d)
+            (ws / "f.txt").write_bytes(b"a\r\nb\r\n")
+            outcome = self._edit(ws, "b", "B")
+            raw = (ws / "f.txt").read_bytes()
+        self.assertTrue(outcome.ok, outcome.content)
+        self.assertEqual(raw, b"a\r\nB\r\n")
+
+    def test_replay_with_the_same_call_identity_is_a_noop(self):
+        with tempfile.TemporaryDirectory() as d:
+            ws = Path(d)
+            (ws / "f.txt").write_text("foo\n", encoding="utf-8")
+            session = Session(Path(d) / "run")
+            try:
+                first = self._edit(ws, "foo", "foo bar", call_key="1-c1", session=session)
+                second = self._edit(ws, "foo", "foo bar", call_key="1-c1", session=session)
+            finally:
+                session.close()
+            content = (ws / "f.txt").read_text(encoding="utf-8")
+        self.assertTrue(first.ok, first.content)
+        self.assertTrue(second.ok, second.content)
+        self.assertIn("目标状态", second.content)
         self.assertEqual(content, "foo bar\n")
-        self.assertIn("已是目标内容", second.content)
 
-    def test_replaying_simple_edit_is_not_an_error(self):
-        first, second, content = self._twice("a = 1\n", "a = 1", "a = 2")
-        self.assertTrue(first.ok and second.ok)
+    def test_landed_write_without_a_logged_result_is_not_reapplied(self):
+        """崩在"写完文件、结果还没进日志"之间：按后像指纹识别，不重复写。"""
+        with tempfile.TemporaryDirectory() as d:
+            ws = Path(d)
+            (ws / "f.txt").write_text("foo bar\n", encoding="utf-8")
+            session = Session(Path(d) / "run")
+            try:
+                session.record_edit("1-c1", "f.txt", sha256_text("foo\n"),
+                                    sha256_text("foo bar\n"))
+                outcome = self._edit(ws, "foo", "foo bar", call_key="1-c1", session=session)
+            finally:
+                session.close()
+            content = (ws / "f.txt").read_text(encoding="utf-8")
+        self.assertTrue(outcome.ok, outcome.content)
+        self.assertEqual(content, "foo bar\n")
+
+    def test_replay_without_call_identity_reports_the_conflict(self):
+        """没有调用身份时不猜"做过"，报 old 找不到。"""
+        with tempfile.TemporaryDirectory() as d:
+            ws = Path(d)
+            (ws / "f.txt").write_text("a = 1\n", encoding="utf-8")
+            self.assertTrue(self._edit(ws, "a = 1", "a = 2").ok)
+            second = self._edit(ws, "a = 1", "a = 2")
+            content = (ws / "f.txt").read_text(encoding="utf-8")
+        self.assertFalse(second.ok)
+        self.assertIn("未找到", second.content)
         self.assertEqual(content, "a = 2\n")
 
     def test_deletion_that_cannot_be_found_still_errors(self):
-        _, second, content = self._twice("keep\nremove me\n", "remove me\n", "")
-        self.assertFalse(second.ok, "删除型编辑无法判断是否做过，找不到原文仍应报错")
+        with tempfile.TemporaryDirectory() as d:
+            ws = Path(d)
+            (ws / "f.txt").write_text("keep\nremove me\n", encoding="utf-8")
+            self.assertTrue(self._edit(ws, "remove me\n", "").ok)
+            second = self._edit(ws, "remove me\n", "")
+            content = (ws / "f.txt").read_text(encoding="utf-8")
+        self.assertFalse(second.ok)
         self.assertEqual(content, "keep\n")
 
-    def test_resume_after_edit_already_landed(self):
+    def test_replace_all_replaces_every_occurrence(self):
         with tempfile.TemporaryDirectory() as d:
-            tmp = Path(d)
-            call = tool_call("e1", "edit_file", path="f.txt", old_string="foo", new_string="foo bar")
-            write_interrupted_log(tmp, "r", [call], set())
-            (tmp / "ws" / "f.txt").write_text("foo bar\n", encoding="utf-8")  # 已落盘，结果没写进日志
-            provider = StrictProvider([finish()])
-            res = harness(tmp, provider, approval=ApprovalGate.allow_all()).resume("r")
-            content = (tmp / "ws" / "f.txt").read_text(encoding="utf-8")
-        self.assertTrue(res.ok, res.reason)
-        self.assertEqual(content, "foo bar\n")
-        self.assertEqual(provider.violations, [])
+            ws = Path(d)
+            (ws / "f.txt").write_text("x x x\n", encoding="utf-8")
+            outcome = self._edit(ws, "x", "y", replace_all=True)
+            content = (ws / "f.txt").read_text(encoding="utf-8")
+        self.assertTrue(outcome.ok, outcome.content)
+        self.assertEqual(content, "y y y\n")
 
 
 class TestReadFileLimits(unittest.TestCase):

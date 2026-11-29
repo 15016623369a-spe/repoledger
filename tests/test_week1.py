@@ -186,7 +186,7 @@ class TestParallelScheduling(unittest.TestCase):
         self.assertTrue(res.ok, res.reason)
         self.assertIn("n1", rec.spans, "可重放的调用照常重新执行")
         self.assertNotIn("s1", rec.spans, "依赖外部会话的调用续跑时不能重放")
-        self.assertIn("已经重置", results["s1"]["content"])
+        self.assertIn("没有重新执行", results["s1"]["content"])
         self.assertEqual(provider.violations, [])
 
 

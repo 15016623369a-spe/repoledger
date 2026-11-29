@@ -343,8 +343,9 @@ class Harness:
 
             if resuming and not self._replay_safe(call):
                 self._append_synthetic(session, turn, raw, args=call.args, content=(
-                    f"进程中断后，{call.name} 依赖的外部会话（如浏览器页面）已经重置，"
-                    "这个调用没有重新执行。请先恢复需要的状态（例如重新打开页面）再继续。"))
+                    f"进程中断后，{call.name} 没有重新执行：它依赖的外部状态可能已重置，"
+                    "或者重放会产生外部副作用（写文件、推送、发请求）。请先用 read_file / "
+                    "list_dir 确认当前状态，不要假设它已经执行过。"))
                 i += 1
                 continue
 
