@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from .approval import ApprovalPaused, Approvals, JournalApproval
+from .approval import ApprovalPaused, Approvals, JournalApproval, RecordingApproval
 from .compact import CompactPolicy, compact_if_needed
 from .context import (Assembled, Budget, assemble, deadline_exceeded,
                       estimate_messages_tokens)
@@ -413,7 +413,10 @@ class Harness:
 
         def run_one(call: ToolCall) -> tuple[Outcome | ApprovalPaused, float]:
             key = f"{response_seq}-{call.id}"
-            gate = JournalApproval(approvals, key) if approvals is not None else ctx.approval
+            # 异步：调度器写 request，人写 decision。
+            # 同步：这里包一层，让同一条审计路径也成立。
+            gate = (JournalApproval(approvals, key) if approvals is not None
+                    else RecordingApproval(ctx.session, ctx.approval, call_key=key))
             call_ctx = replace(ctx, call_key=key, approval=gate)
             started = time.perf_counter()
             try:
