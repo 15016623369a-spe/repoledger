@@ -25,7 +25,7 @@ from pathlib import Path
 from unittest import mock
 
 from agent import cli
-from agent.context import Budget
+from agent.context import Budget, COLLAPSE_MARK, assemble
 from agent.events import EventLogCorrupted, EventType
 from agent.fsutil import sha256_text
 from agent.llm import (LLMError, LLMResponse, OpenAICompatProvider, ProtocolCheckingProvider,
@@ -585,6 +585,57 @@ class TestEditFileSemantics(unittest.TestCase):
             content = (ws / "f.txt").read_text(encoding="utf-8")
         self.assertTrue(outcome.ok, outcome.content)
         self.assertEqual(content, "y y y\n")
+
+
+class TestCollapsedPointers(unittest.TestCase):
+    """折叠后的占位文案必须是**能用的**指针。
+
+    旧实现把折叠结果替换成一句固定文案"原始内容见日志 artifacts"：没有路径，
+    而且小于预览上限的结果根本没有落盘。模型读到这句话既不知道去哪找，也没有
+    能力去找——`read_artifact` 读的是本 run 的 artifacts/，它读不到 events.jsonl。
+    于是"折叠为证据指针"只是一句话，而简历上写的是"折叠为证据指针"。
+    """
+
+    def test_collapsed_tool_result_points_at_a_readable_artifact(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            (tmp / "ws").mkdir()
+            (tmp / "ws" / "evidence.txt").write_text("证据行\n" * 1_500, encoding="utf-8")
+            script = [LLMResponse(text=f"第{i}步",
+                                  tool_calls=[tool_call(f"c{i}", "read_file",
+                                                        path="evidence.txt")])
+                      for i in range(6)]
+            provider = StrictProvider(script + [finish()])
+            cfg = HarnessConfig(workspace=tmp / "ws", runs_root=tmp / "runs",
+                                budget=Budget(max_input_tokens=3_000))
+            res = Harness(provider=provider, config=cfg).run("反复读大文件")
+
+            session = Session(res.run_dir)
+            try:
+                assembled = assemble(session, Budget(max_input_tokens=3_000))
+                collapsed = [m for m in assembled.messages
+                             if m.get("role") == "tool"
+                             and "[collapsed:" in (m.get("content") or "")]
+                self.assertTrue(collapsed, "预算应该逼出至少一次折叠")
+
+                pointer = collapsed[0]["content"]
+                match = re.search(r"artifacts/[\w.\-]+\.txt", pointer)
+                self.assertIsNotNone(match, f"折叠后没有可用的指针：{pointer}")
+
+                # 用模型能用的那条路径去读，内容必须真的在
+                ctx = ToolContext(workspace=tmp / "ws", session=session,
+                                  approval=ApprovalGate.allow_all())
+                got = default_registry(allow_bash=False).execute(
+                    ToolCall("r", "read_artifact", {"path": match.group(0), "limit": 3}), ctx)
+            finally:
+                session.close()
+        self.assertTrue(got.ok, got.content)
+        self.assertIn("证据行", got.content)
+
+    def test_the_fallback_marker_does_not_pretend_to_have_a_pointer(self):
+        """没有落盘副本时（合成结果）必须如实说取不回，不能给一句空话。"""
+        self.assertIn("无法取回", COLLAPSE_MARK)
+        self.assertNotIn("artifacts", COLLAPSE_MARK)
 
 
 class TestReadFileLimits(unittest.TestCase):

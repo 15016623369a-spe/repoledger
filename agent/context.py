@@ -10,6 +10,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
+from .events import EventType
 from .session import Session, derive_messages
 
 # ---------------------------------------------------------------- token 计量
@@ -74,7 +75,24 @@ def deadline_exceeded(session: Session, budget: Budget) -> bool:
 
 
 # ---------------------------------------------------------------- 装配
-COLLAPSE_MARK = "[collapsed: 工具结果已折叠为指针，原始内容见日志 artifacts]"
+#
+# 折叠必须给出**真的**指针。
+#
+# 旧实现把折叠结果替换成一句固定文案"原始内容见日志 artifacts"——没有路径，
+# 而且小于预览上限的工具结果根本没有 artifact。模型读到这句话既不知道去哪里找，
+# 也没有能力去找：它读不到 events.jsonl。于是"折叠为证据指针"只是一句话。
+#
+# 现在每条工具结果在写入日志时都会落一份 artifact（见 tools.py 的 _prune_maybe），
+# 折叠时把路径拼进指针，模型可以直接用 read_artifact 取回原文。
+COLLAPSE_MARK = "[collapsed: 原始结果没有落盘（合成结果或子 agent 摘要），无法取回]"
+
+
+def _pointer(artifact: str | None) -> str:
+    """折叠后的占位文案。有 artifact 才是指针，没有就如实说取不回。"""
+    if not artifact:
+        return COLLAPSE_MARK
+    return (f"[collapsed: 完整原文在 {artifact}（未截断）；"
+            "用 read_artifact 读取，或传 pattern 按正则搜索]")
 
 # 工具结果回灌默认上限（第一档：剪枝但保留指针）
 DEFAULT_TOOL_PREVIEW = 4000
@@ -102,6 +120,19 @@ class Assembled:
         }
 
 
+def _artifact_index(events: list) -> dict[str, str]:
+    """call_id → artifact 相对路径。折叠时用它把占位文案换成真指针。"""
+    index: dict[str, str] = {}
+    for event in events:
+        if event.type != EventType.TOOL_RESULT:
+            continue
+        artifact = event.data.get("artifact")
+        call_id = event.data.get("call_id")
+        if artifact and call_id:
+            index[str(call_id)] = str(artifact)
+    return index
+
+
 def assemble(session: Session, budget: Budget) -> Assembled:
     """纯函数：日志 + 预算 → 请求消息。
 
@@ -110,6 +141,7 @@ def assemble(session: Session, budget: Budget) -> Assembled:
     """
     events = session.events
     messages = derive_messages(events)
+    artifacts = _artifact_index(events)
     est = estimate_messages_tokens(messages)
     ceiling = int(budget.max_input_tokens * 0.8)
     collapsed = 0
@@ -124,12 +156,13 @@ def assemble(session: Session, budget: Budget) -> Assembled:
                 break
             old = messages[idx]
             before = estimate_tokens(old.get("content"))
+            pointer = _pointer(artifacts.get(str(old.get("tool_call_id", ""))))
             messages[idx] = {
                 "role": "tool",
                 "tool_call_id": old.get("tool_call_id", ""),
-                "content": COLLAPSE_MARK,
+                "content": pointer,
             }
-            est -= before - estimate_tokens(COLLAPSE_MARK)
+            est -= before - estimate_tokens(pointer)
             collapsed += 1
 
     return Assembled(messages=messages, est_tokens=est, collapsed=collapsed,

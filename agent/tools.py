@@ -211,21 +211,30 @@ def _validate_args(spec: ToolSpec, args: dict[str, Any]) -> None:
 
 def _prune_maybe(outcome: Outcome, ctx: ToolContext,
                  preview_chars: int) -> Outcome:
+    """超过预览上限就截断，并把**完整原文落一份 artifact**。
+
+    落盘不再只针对被截断的结果：上下文层会把旧工具结果折叠成指针，指针要指得到
+    东西，就得保证每条结果都有落盘副本。没被截断的结果也存一份，代价是一个小文件，
+    收益是"折叠后仍可取回"这句话在每一条上成立。
+    """
+    artifact = outcome.artifact
+    if ctx.session is not None and artifact is None:
+        # 用调用标识命名：同一批并行调用会同时落盘，用 next_seq 命名会互相覆盖
+        artifact = ctx.session.write_artifact(ctx.call_key or ctx.session.log.next_seq,
+                                              outcome.content)
+
     if outcome.truncated or len(outcome.content) <= preview_chars:
-        return outcome
+        return Outcome(ok=outcome.ok, content=outcome.content, artifact=artifact,
+                       truncated=outcome.truncated, terminal=outcome.terminal)
+
     head = outcome.content[:HEAD_CHARS]
     tail = outcome.content[-TAIL_CHARS:]
     dropped = len(outcome.content) - HEAD_CHARS - TAIL_CHARS
-    artifact = None
-    if ctx.session is not None:
-        # 用调用标识命名：同一批并行调用会同时落盘，用 next_seq 命名会互相覆盖
-        art = ctx.session.write_artifact(ctx.call_key or ctx.session.log.next_seq,
-                                         outcome.content)
-        artifact = art
-        note = (f"\n\n[已截断 {dropped} 字符；完整结果: {art}，"
-                "可用 read_artifact 分段读取，或传 pattern 按正则搜索]")
-    else:
+    if artifact is None:
         note = f"\n\n[已截断 {dropped} 字符]"
+    else:
+        note = (f"\n\n[已截断 {dropped} 字符；完整结果: {artifact}，"
+                "可用 read_artifact 分段读取，或传 pattern 按正则搜索]")
     return Outcome(ok=outcome.ok, content=f"{head}\n\n…（中间 {dropped} 字符省略）…\n\n{tail}{note}",
                    artifact=artifact, truncated=True, terminal=outcome.terminal)
 
