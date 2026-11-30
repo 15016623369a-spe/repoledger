@@ -19,6 +19,7 @@ from .context import estimate_tokens
 from .fsutil import atomic_write_text, read_text_exact, sha256_text
 from .approval import ApprovalPaused
 from .sandbox import (MAX_READ_BYTES, ApprovalRequest, CommandVerdict, SandboxViolation,
+                       reject_hardlink,
                       check_command, is_binary, resolve_within, safe_read_text,
                       shell_env)
 
@@ -246,6 +247,7 @@ def _ok(content: str, **kw: Any) -> Outcome:
 
 def tool_read_file(ctx: ToolContext, args: dict[str, Any]) -> Outcome:
     path = resolve_within(ctx.root(), args["path"])
+    reject_hardlink(path)
     if not path.exists():
         raise ToolError(f"文件不存在: {args['path']}")
     if path.is_dir():
@@ -292,6 +294,8 @@ def _approved(ctx: ToolContext, req: ApprovalRequest) -> bool:
 
 def tool_write_file(ctx: ToolContext, args: dict[str, Any]) -> Outcome:
     path = resolve_within(ctx.root(), args["path"])
+    if path.exists():
+        reject_hardlink(path)
     content = args.get("content") or ""
     if not _approved(ctx, ApprovalRequest("write", str(path), "写文件")):
         raise FatalToolError(f"写入未获批: {path}")
@@ -319,6 +323,7 @@ def tool_edit_file(ctx: ToolContext, args: dict[str, Any]) -> Outcome:
     path = resolve_within(ctx.root(), args["path"])
     if not path.exists():
         raise ToolError(f"文件不存在: {args['path']}")
+    reject_hardlink(path)
 
     old = args.get("old_string")
     new = args.get("new_string") or ""

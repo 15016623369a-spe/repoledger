@@ -32,7 +32,9 @@ from agent.llm import (LLMError, LLMResponse, OpenAICompatProvider, ProtocolChec
                        ProtocolError, ScriptedProvider, SimulatedCrash, protocol_errors,
                        tool_call)
 from agent.loop import DEFAULT_SYSTEM, Harness, HarnessConfig
-from agent.sandbox import ApprovalGate, ApprovalRequest, check_command, shell_env
+from agent.mcp import _make_handler
+from agent.sandbox import (ApprovalGate, ApprovalRequest, SandboxViolation, check_command,
+                           shell_env)
 from agent.session import Session
 from agent.tools import ToolCall, ToolContext, default_registry
 
@@ -664,3 +666,80 @@ class TestReadFileLimits(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestPathSandboxBoundaries(unittest.TestCase):
+    """`resolve()` 能证明**名字**在工作区内，证明不了 **inode** 在工作区内。"""
+
+    def test_hardlink_cannot_escape_the_workspace(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "secret.txt").write_text("api key = sk-live\n", encoding="utf-8")
+            ws = root / "ws"
+            ws.mkdir()
+            os.link(root / "secret.txt", ws / "leak.txt")  # 名字在内，inode 在外
+
+            ctx = ToolContext(workspace=ws, approval=ApprovalGate.allow_all())
+            outcome = default_registry(allow_bash=False).execute(
+                ToolCall("r", "read_file", {"path": "leak.txt"}), ctx)
+
+        self.assertFalse(outcome.ok)
+        self.assertEqual(outcome.denied_by, "sandbox")
+        self.assertIn("多硬链接", outcome.content)
+        self.assertNotIn("sk-live", outcome.content, "内容不能先读出来再报错")
+
+    def test_an_ordinary_file_is_still_readable(self):
+        with tempfile.TemporaryDirectory() as d:
+            ws = Path(d)
+            (ws / "note.txt").write_text("hello\n", encoding="utf-8")
+            ctx = ToolContext(workspace=ws, approval=ApprovalGate.allow_all())
+            outcome = default_registry(allow_bash=False).execute(
+                ToolCall("r", "read_file", {"path": "note.txt"}), ctx)
+        self.assertTrue(outcome.ok, outcome.content)
+        self.assertIn("hello", outcome.content)
+
+
+class _StubMCPClient:
+    def __init__(self):
+        self.calls: list[tuple[str, dict]] = []
+
+    def call_tool(self, name, args, timeout=None):
+        self.calls.append((name, dict(args)))
+        return {"content": [{"type": "text", "text": "ok"}]}
+
+
+class TestMCPPathArguments(unittest.TestCase):
+    """MCP 客户端不猜哪些参数是路径：配置声明了才校验，没声明就交给 server。"""
+
+    def test_declared_path_arguments_cannot_escape_the_workspace(self):
+        with tempfile.TemporaryDirectory() as d:
+            ws = Path(d) / "ws"
+            ws.mkdir()
+            ctx = ToolContext(workspace=ws, approval=ApprovalGate.allow_all())
+            client = _StubMCPClient()
+            handler = _make_handler(client, "srv", "read", 5.0, ["path"])
+            with self.assertRaises(SandboxViolation):
+                handler(ctx, {"path": "../outside.txt"})
+            self.assertEqual(client.calls, [], "越界调用不该到达 server")
+
+    def test_an_in_workspace_path_is_forwarded(self):
+        with tempfile.TemporaryDirectory() as d:
+            ws = Path(d) / "ws"
+            ws.mkdir()
+            ctx = ToolContext(workspace=ws, approval=ApprovalGate.allow_all())
+            client = _StubMCPClient()
+            handler = _make_handler(client, "srv", "read", 5.0, ["path"])
+            outcome = handler(ctx, {"path": "docs/a.md"})
+            self.assertTrue(outcome.ok, outcome.content)
+            self.assertEqual(len(client.calls), 1)
+
+    def test_undeclared_arguments_are_left_to_the_server(self):
+        """这是文档化的边界：客户端不知道哪些参数是路径，也不猜。"""
+        with tempfile.TemporaryDirectory() as d:
+            ws = Path(d) / "ws"
+            ws.mkdir()
+            ctx = ToolContext(workspace=ws, approval=ApprovalGate.allow_all())
+            client = _StubMCPClient()
+            handler = _make_handler(client, "srv", "read", 5.0, None)
+            handler(ctx, {"path": "../outside.txt"})
+            self.assertEqual(len(client.calls), 1)

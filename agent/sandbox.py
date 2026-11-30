@@ -35,6 +35,26 @@ def resolve_within(root: Path, user_path: str) -> Path:
     return target
 
 
+def reject_hardlink(path: Path) -> None:
+    """拒绝 nlink > 1 的文件。
+
+    `resolve()` 能证明**名字**在工作区内，证明不了 **inode** 在：先在工作区里建一个
+    指向外部文件的硬链接，再读这个链接，内容就是外部的。这个通道在 bash 可用时没有
+    意义（agent 本来就能 cat），但在 `--no-bash` 下它会把路径沙箱绕穿。
+
+    只看 nlink 无法证明链接目标在内部，但能把这个通道关掉：正常的 Git 工作树里没有
+    多硬链接的文件，而 agent 没有理由需要一个。
+    """
+    try:
+        st = path.stat()
+    except OSError:
+        return
+    if st.st_nlink > 1:
+        raise SandboxViolation(
+            f"拒绝访问多硬链接文件：{path.name}（nlink={st.st_nlink}）。"
+            "硬链接的 inode 无法证明在工作区内。")
+
+
 @dataclass(frozen=True)
 class CommandVerdict:
     allowed: bool
