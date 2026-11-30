@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict
+from typing import Any
 
 from .events import Event, EventType
 from .sandbox import ApprovalRequest
@@ -53,3 +54,36 @@ class JournalApproval:
             if (same_call or same_scope) and seq in self.approvals.decisions:
                 return self.approvals.decisions[seq]
         raise ApprovalPaused(request)
+
+
+class RecordingApproval:
+    """同步审批也留痕。
+
+    README 说"把模型调用、工具结果和人工审批写进追加式事件日志"。这句话对异步
+    模式成立——调度器写 `approval/request`，人在 CLI 里写 `approval/decision`——
+    但对同步模式原本不成立：决策只活在那一次调用的内存里，进程一退就没了，
+    事后无法回答"这次写是谁批的"。
+
+    这里把同一条路径补齐：先写 request，再问人，再把决策写回去。
+    这是审计需求，不是重放需求——重放用的是 event 里已记录的结果。
+    """
+
+    def __init__(self, session: Any, gate: Any, *, call_key: str):
+        self.session = session
+        self.gate = gate
+        self.call_key = call_key
+
+    def ask(self, request: ApprovalRequest) -> bool:
+        seq = self.session.append(EventType.APPROVAL_REQUEST, {
+            "call_key": self.call_key,
+            "tool": request.kind,
+            "mode": "sync",
+            **asdict(request),
+        }).seq
+        approved = bool(self.gate.ask(request))
+        self.session.append(EventType.APPROVAL_DECISION, {
+            "request_seq": seq,
+            "approved": approved,
+            "source": "sync",
+        })
+        return approved

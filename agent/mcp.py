@@ -11,6 +11,8 @@
   · 只注册配置里 allowedTools 列出的工具，没配就一个都不注册（fail closed）；
   · 工具返回的内容一律标记为外部数据，其中的指令无效；
   · 带 URL 参数的工具先过域名守卫：只允许 http/https，白名单外的域名要审批；
+  · 配置里用 pathArguments 声明「哪些参数是工作区里的路径」，声明过的在调用前
+    一律 resolve_within 校验；没声明的参数由 server 自己负责——客户端不猜语义；
   · 子进程环境变量按白名单传入，API key 不会泄露给 MCP Server。
 """
 from __future__ import annotations
@@ -28,7 +30,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from .approval import JournalApproval
-from .sandbox import ApprovalRequest, shell_env
+from .sandbox import ApprovalRequest, resolve_within, shell_env
 from .tools import GuardDecision, Outcome, ToolCall, ToolContext, ToolRegistry, ToolSpec
 
 PROTOCOL_VERSION = "2025-06-18"
@@ -291,6 +293,8 @@ class ServerConfig:
     stateful: bool = False
     replay_safe_tools: list[str] = field(default_factory=list)
     url_arguments: dict[str, str] = field(default_factory=dict)
+    # 声明为「工作区路径」的参数名。声明过的在调用前校验，避免客户端替 server 猜语义。
+    path_arguments: list[str] = field(default_factory=list)
     allowed_domains: list[str] = field(default_factory=list)
     timeout: float = 60.0
 
@@ -308,6 +312,7 @@ class ServerConfig:
             stateful=bool(raw.get("stateful", False)),
             replay_safe_tools=[str(t) for t in raw.get("replaySafeTools") or []],
             url_arguments={str(k): str(v) for k, v in (raw.get("urlArguments") or {}).items()},
+            path_arguments=[str(a) for a in raw.get("pathArguments") or []],
             allowed_domains=[str(d).lower().lstrip(".") for d in raw.get("allowedDomains") or []],
             timeout=float(raw.get("timeoutSeconds") or 60.0),
         )
@@ -374,10 +379,18 @@ def domain_guard(cfg: ServerConfig):
     return guard
 
 
-def _make_handler(client: MCPClient, server: str, tool: str, timeout: float):
+def _make_handler(client: MCPClient, server: str, tool: str, timeout: float,
+                  path_arguments: list[str] | None = None):
     source = f"{server}/{tool}"
+    guards = tuple(path_arguments or ())
 
     def handler(ctx: ToolContext, args: dict[str, Any]) -> Outcome:
+        # 声明过是路径的参数，先过工作区边界。不猜哪些参数是路径：猜错会拦掉
+        # 合法调用，猜漏会放行越界调用，两种都比"让配置显式声明"差。
+        for name in guards:
+            value = args.get(name)
+            if isinstance(value, str) and value:
+                resolve_within(ctx.root(), value)
         try:
             result = client.call_tool(tool, args, timeout=timeout)
         except MCPError as exc:
@@ -405,7 +418,8 @@ def register_server(registry: ToolRegistry, client: MCPClient, cfg: ServerConfig
             name=name,
             description=(f"[MCP {cfg.name}] " + str(tool.get("description") or ""))[:MAX_DESCRIPTION],
             parameters=schema,
-            handler=_make_handler(client, cfg.name, raw_name, cfg.timeout),
+            handler=_make_handler(client, cfg.name, raw_name, cfg.timeout,
+                                  cfg.path_arguments),
             # 是否可并行、续跑能否重放，以本地配置为准，不信任 server 自报的 annotations
             parallel_safe=raw_name in cfg.parallel_safe_tools and raw_name not in cfg.url_arguments,
             replay_safe=(not cfg.stateful) or raw_name in cfg.replay_safe_tools,
@@ -447,6 +461,7 @@ def load_mcp_servers(config_path: Path, registry: ToolRegistry, *,
                 "available": len(tools),
                 "registered": registered,
                 "allowed_domains": cfg.allowed_domains,
+                "path_arguments": cfg.path_arguments,
                 "startup_s": round(time.monotonic() - started, 1),
             }
     except Exception:

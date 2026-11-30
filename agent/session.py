@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -208,6 +209,58 @@ class Session:
         path = self.artifacts_dir / f"{stem}.{suffix or 'txt'}"
         path.write_text(content, encoding="utf-8")
         return str(path.relative_to(self.run_dir))
+
+    # ---------- 编辑幂等 ----------
+    @property
+    def edit_journal(self) -> Path:
+        """记录已生效的编辑，供续跑重放时按调用身份判定。
+
+        与 events.jsonl 分开：它是派生状态，不是事实。日志丢了它还能重建；
+        它坏了只影响"这次重放要不要再写一遍"，不影响任何已有结论。
+        """
+        return self.run_dir / "edits.jsonl"
+
+    def record_edit(self, call_key: str, path: str, before: str, after: str) -> None:
+        line = json.dumps(
+            {"call_key": call_key, "path": path, "before": before, "after": after},
+            ensure_ascii=False,
+        )
+        with self.edit_journal.open("a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+
+    def applied_edit(self, call_key: str | None, path: str,
+                     current_sha: str) -> dict[str, Any] | None:
+        """文件是否已经处于这条编辑的目标状态。
+
+        两个判据都是可观察的，都**不从内容反推做过什么**：
+
+        - 同一调用身份出现过（一次 run 内多次重放同一条编辑）；
+        - 该路径的历史记录里，有一条的目标后像正好等于文件当前的指纹。
+
+        第二条覆盖"崩在写入与记录之间"这个窗口：文件要么是旧内容（指纹不等，
+        重写一遍），要么已经是新内容（指纹相等，跳过）。两种情况都无需猜测。
+        """
+        try:
+            lines = self.edit_journal.read_text(encoding="utf-8").splitlines()
+        except FileNotFoundError:
+            return None
+        found: dict[str, Any] | None = None
+        for line in lines:
+            if not line.strip():
+                continue
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            if call_key is not None and entry.get("call_key") == call_key:
+                found = entry
+            elif entry.get("path") == path and entry.get("after") == current_sha:
+                found = entry
+        return found
 
     # ---------- 投影 ----------
     @property

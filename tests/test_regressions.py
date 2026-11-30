@@ -25,13 +25,16 @@ from pathlib import Path
 from unittest import mock
 
 from agent import cli
-from agent.context import Budget
+from agent.context import Budget, COLLAPSE_MARK, assemble
 from agent.events import EventLogCorrupted, EventType
+from agent.fsutil import sha256_text
 from agent.llm import (LLMError, LLMResponse, OpenAICompatProvider, ProtocolCheckingProvider,
                        ProtocolError, ScriptedProvider, SimulatedCrash, protocol_errors,
                        tool_call)
 from agent.loop import DEFAULT_SYSTEM, Harness, HarnessConfig
-from agent.sandbox import ApprovalGate, ApprovalRequest, check_command, shell_env
+from agent.mcp import _make_handler
+from agent.sandbox import (ApprovalGate, ApprovalRequest, SandboxViolation, check_command,
+                           shell_env)
 from agent.session import Session
 from agent.tools import ToolCall, ToolContext, default_registry
 
@@ -455,49 +458,186 @@ class TestSummaryPosition(unittest.TestCase):
         self.assertEqual(provider.violations, [])
 
 
-class TestEditFileIdempotent(unittest.TestCase):
-    def _edit(self, ws: Path, old: str, new: str):
-        ctx = ToolContext(workspace=ws, approval=ApprovalGate.allow_all())
-        return default_registry(allow_bash=False).execute(
-            ToolCall("e", "edit_file", {"path": "f.txt", "old_string": old, "new_string": new}),
-            ctx)
+class TestEditFileSemantics(unittest.TestCase):
+    """编辑的成功判据必须是可观察的。
 
-    def _twice(self, initial: str, old: str, new: str):
+    旧实现从内容反推"是不是已经做过"：只要 `new` 已在文件里、且把 `new` 抹掉之后
+    `old` 不再出现，就报"已应用"。外部审查给出四类反例，其中两类会**静默成功而
+    文件根本没改**——模型带着这条假证据继续往下走。
+
+    现在的判据是：写入后回读逐字节比对；重放只认调用身份与后像指纹。两者都不猜。
+    """
+
+    def _edit(self, ws: Path, old: str, new: str, *, call_key: str | None = None,
+              replace_all: bool | None = None, session: Session | None = None):
+        ctx = ToolContext(workspace=ws, approval=ApprovalGate.allow_all(),
+                          call_key=call_key, session=session)
+        args = {"path": "f.txt", "old_string": old, "new_string": new}
+        if replace_all is not None:
+            args["replace_all"] = replace_all
+        return default_registry(allow_bash=False).execute(
+            ToolCall("e", "edit_file", args), ctx)
+
+    def test_typo_in_old_string_is_an_error_not_a_silent_success(self):
+        """文件里已经有 new 时，old 拼错不能报成功。"""
         with tempfile.TemporaryDirectory() as d:
             ws = Path(d)
-            (ws / "f.txt").write_text(initial, encoding="utf-8")
-            first, second = self._edit(ws, old, new), self._edit(ws, old, new)
-            return first, second, (ws / "f.txt").read_text(encoding="utf-8")
+            (ws / "f.txt").write_text("x = fixed\n", encoding="utf-8")
+            outcome = self._edit(ws, "fixd", "fixed")
+            content = (ws / "f.txt").read_text(encoding="utf-8")
+        self.assertFalse(outcome.ok)
+        self.assertIn("未找到", outcome.content)
+        self.assertEqual(content, "x = fixed\n")
 
-    def test_replaying_edit_whose_new_contains_old(self):
-        """修复前：foo → foo bar 重放一次会变成 foo bar bar。"""
-        first, second, content = self._twice("foo\n", "foo", "foo bar")
-        self.assertTrue(first.ok and second.ok)
+    def test_overlapping_old_and_new_actually_edits(self):
+        """`aaaa` 用 `aaa`→`aa`：旧实现静默不动却报"已应用"。
+
+        这里不断言报错——`str.count` 不重叠，所以它是一次合法替换。要断言的是
+        **文件真的变了**，而不是又一次"报成功、没动文件"。
+        """
+        with tempfile.TemporaryDirectory() as d:
+            ws = Path(d)
+            (ws / "f.txt").write_text("aaaa\n", encoding="utf-8")
+            outcome = self._edit(ws, "aaa", "aa")
+            content = (ws / "f.txt").read_text(encoding="utf-8")
+        self.assertTrue(outcome.ok, outcome.content)
+        self.assertNotIn("未重复写入", outcome.content)
+        self.assertEqual(content, "aaa\n")
+        self.assertIn("回读校验通过", outcome.content)
+
+    def test_empty_old_string_cannot_corrupt_the_file(self):
+        """空 old + replace_all 会把文件插成 `XaXbXcX`。"""
+        with tempfile.TemporaryDirectory() as d:
+            ws = Path(d)
+            (ws / "f.txt").write_text("abc\n", encoding="utf-8")
+            outcome = self._edit(ws, "", "X", replace_all=True)
+            content = (ws / "f.txt").read_text(encoding="utf-8")
+        self.assertFalse(outcome.ok)
+        self.assertEqual(content, "abc\n")
+
+    def test_crlf_files_keep_their_line_endings(self):
+        """旧实现读写都过 universal newlines，改一行会把整个文件变成 LF。"""
+        with tempfile.TemporaryDirectory() as d:
+            ws = Path(d)
+            (ws / "f.txt").write_bytes(b"a\r\nb\r\n")
+            outcome = self._edit(ws, "b", "B")
+            raw = (ws / "f.txt").read_bytes()
+        self.assertTrue(outcome.ok, outcome.content)
+        self.assertEqual(raw, b"a\r\nB\r\n")
+
+    def test_replay_with_the_same_call_identity_is_a_noop(self):
+        with tempfile.TemporaryDirectory() as d:
+            ws = Path(d)
+            (ws / "f.txt").write_text("foo\n", encoding="utf-8")
+            session = Session(Path(d) / "run")
+            try:
+                first = self._edit(ws, "foo", "foo bar", call_key="1-c1", session=session)
+                second = self._edit(ws, "foo", "foo bar", call_key="1-c1", session=session)
+            finally:
+                session.close()
+            content = (ws / "f.txt").read_text(encoding="utf-8")
+        self.assertTrue(first.ok, first.content)
+        self.assertTrue(second.ok, second.content)
+        self.assertIn("目标状态", second.content)
         self.assertEqual(content, "foo bar\n")
-        self.assertIn("已是目标内容", second.content)
 
-    def test_replaying_simple_edit_is_not_an_error(self):
-        first, second, content = self._twice("a = 1\n", "a = 1", "a = 2")
-        self.assertTrue(first.ok and second.ok)
+    def test_landed_write_without_a_logged_result_is_not_reapplied(self):
+        """崩在"写完文件、结果还没进日志"之间：按后像指纹识别，不重复写。"""
+        with tempfile.TemporaryDirectory() as d:
+            ws = Path(d)
+            (ws / "f.txt").write_text("foo bar\n", encoding="utf-8")
+            session = Session(Path(d) / "run")
+            try:
+                session.record_edit("1-c1", "f.txt", sha256_text("foo\n"),
+                                    sha256_text("foo bar\n"))
+                outcome = self._edit(ws, "foo", "foo bar", call_key="1-c1", session=session)
+            finally:
+                session.close()
+            content = (ws / "f.txt").read_text(encoding="utf-8")
+        self.assertTrue(outcome.ok, outcome.content)
+        self.assertEqual(content, "foo bar\n")
+
+    def test_replay_without_call_identity_reports_the_conflict(self):
+        """没有调用身份时不猜"做过"，报 old 找不到。"""
+        with tempfile.TemporaryDirectory() as d:
+            ws = Path(d)
+            (ws / "f.txt").write_text("a = 1\n", encoding="utf-8")
+            self.assertTrue(self._edit(ws, "a = 1", "a = 2").ok)
+            second = self._edit(ws, "a = 1", "a = 2")
+            content = (ws / "f.txt").read_text(encoding="utf-8")
+        self.assertFalse(second.ok)
+        self.assertIn("未找到", second.content)
         self.assertEqual(content, "a = 2\n")
 
     def test_deletion_that_cannot_be_found_still_errors(self):
-        _, second, content = self._twice("keep\nremove me\n", "remove me\n", "")
-        self.assertFalse(second.ok, "删除型编辑无法判断是否做过，找不到原文仍应报错")
+        with tempfile.TemporaryDirectory() as d:
+            ws = Path(d)
+            (ws / "f.txt").write_text("keep\nremove me\n", encoding="utf-8")
+            self.assertTrue(self._edit(ws, "remove me\n", "").ok)
+            second = self._edit(ws, "remove me\n", "")
+            content = (ws / "f.txt").read_text(encoding="utf-8")
+        self.assertFalse(second.ok)
         self.assertEqual(content, "keep\n")
 
-    def test_resume_after_edit_already_landed(self):
+    def test_replace_all_replaces_every_occurrence(self):
+        with tempfile.TemporaryDirectory() as d:
+            ws = Path(d)
+            (ws / "f.txt").write_text("x x x\n", encoding="utf-8")
+            outcome = self._edit(ws, "x", "y", replace_all=True)
+            content = (ws / "f.txt").read_text(encoding="utf-8")
+        self.assertTrue(outcome.ok, outcome.content)
+        self.assertEqual(content, "y y y\n")
+
+
+class TestCollapsedPointers(unittest.TestCase):
+    """折叠后的占位文案必须是**能用的**指针。
+
+    旧实现把折叠结果替换成一句固定文案"原始内容见日志 artifacts"：没有路径，
+    而且小于预览上限的结果根本没有落盘。模型读到这句话既不知道去哪找，也没有
+    能力去找——`read_artifact` 读的是本 run 的 artifacts/，它读不到 events.jsonl。
+    于是"折叠为证据指针"只是一句话，而简历上写的是"折叠为证据指针"。
+    """
+
+    def test_collapsed_tool_result_points_at_a_readable_artifact(self):
         with tempfile.TemporaryDirectory() as d:
             tmp = Path(d)
-            call = tool_call("e1", "edit_file", path="f.txt", old_string="foo", new_string="foo bar")
-            write_interrupted_log(tmp, "r", [call], set())
-            (tmp / "ws" / "f.txt").write_text("foo bar\n", encoding="utf-8")  # 已落盘，结果没写进日志
-            provider = StrictProvider([finish()])
-            res = harness(tmp, provider, approval=ApprovalGate.allow_all()).resume("r")
-            content = (tmp / "ws" / "f.txt").read_text(encoding="utf-8")
-        self.assertTrue(res.ok, res.reason)
-        self.assertEqual(content, "foo bar\n")
-        self.assertEqual(provider.violations, [])
+            (tmp / "ws").mkdir()
+            (tmp / "ws" / "evidence.txt").write_text("证据行\n" * 1_500, encoding="utf-8")
+            script = [LLMResponse(text=f"第{i}步",
+                                  tool_calls=[tool_call(f"c{i}", "read_file",
+                                                        path="evidence.txt")])
+                      for i in range(6)]
+            provider = StrictProvider(script + [finish()])
+            cfg = HarnessConfig(workspace=tmp / "ws", runs_root=tmp / "runs",
+                                budget=Budget(max_input_tokens=3_000))
+            res = Harness(provider=provider, config=cfg).run("反复读大文件")
+
+            session = Session(res.run_dir)
+            try:
+                assembled = assemble(session, Budget(max_input_tokens=3_000))
+                collapsed = [m for m in assembled.messages
+                             if m.get("role") == "tool"
+                             and "[collapsed:" in (m.get("content") or "")]
+                self.assertTrue(collapsed, "预算应该逼出至少一次折叠")
+
+                pointer = collapsed[0]["content"]
+                match = re.search(r"artifacts/[\w.\-]+\.txt", pointer)
+                self.assertIsNotNone(match, f"折叠后没有可用的指针：{pointer}")
+
+                # 用模型能用的那条路径去读，内容必须真的在
+                ctx = ToolContext(workspace=tmp / "ws", session=session,
+                                  approval=ApprovalGate.allow_all())
+                got = default_registry(allow_bash=False).execute(
+                    ToolCall("r", "read_artifact", {"path": match.group(0), "limit": 3}), ctx)
+            finally:
+                session.close()
+        self.assertTrue(got.ok, got.content)
+        self.assertIn("证据行", got.content)
+
+    def test_the_fallback_marker_does_not_pretend_to_have_a_pointer(self):
+        """没有落盘副本时（合成结果）必须如实说取不回，不能给一句空话。"""
+        self.assertIn("无法取回", COLLAPSE_MARK)
+        self.assertNotIn("artifacts", COLLAPSE_MARK)
 
 
 class TestReadFileLimits(unittest.TestCase):
@@ -526,3 +666,80 @@ class TestReadFileLimits(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestPathSandboxBoundaries(unittest.TestCase):
+    """`resolve()` 能证明**名字**在工作区内，证明不了 **inode** 在工作区内。"""
+
+    def test_hardlink_cannot_escape_the_workspace(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "secret.txt").write_text("api key = sk-live\n", encoding="utf-8")
+            ws = root / "ws"
+            ws.mkdir()
+            os.link(root / "secret.txt", ws / "leak.txt")  # 名字在内，inode 在外
+
+            ctx = ToolContext(workspace=ws, approval=ApprovalGate.allow_all())
+            outcome = default_registry(allow_bash=False).execute(
+                ToolCall("r", "read_file", {"path": "leak.txt"}), ctx)
+
+        self.assertFalse(outcome.ok)
+        self.assertEqual(outcome.denied_by, "sandbox")
+        self.assertIn("多硬链接", outcome.content)
+        self.assertNotIn("sk-live", outcome.content, "内容不能先读出来再报错")
+
+    def test_an_ordinary_file_is_still_readable(self):
+        with tempfile.TemporaryDirectory() as d:
+            ws = Path(d)
+            (ws / "note.txt").write_text("hello\n", encoding="utf-8")
+            ctx = ToolContext(workspace=ws, approval=ApprovalGate.allow_all())
+            outcome = default_registry(allow_bash=False).execute(
+                ToolCall("r", "read_file", {"path": "note.txt"}), ctx)
+        self.assertTrue(outcome.ok, outcome.content)
+        self.assertIn("hello", outcome.content)
+
+
+class _StubMCPClient:
+    def __init__(self):
+        self.calls: list[tuple[str, dict]] = []
+
+    def call_tool(self, name, args, timeout=None):
+        self.calls.append((name, dict(args)))
+        return {"content": [{"type": "text", "text": "ok"}]}
+
+
+class TestMCPPathArguments(unittest.TestCase):
+    """MCP 客户端不猜哪些参数是路径：配置声明了才校验，没声明就交给 server。"""
+
+    def test_declared_path_arguments_cannot_escape_the_workspace(self):
+        with tempfile.TemporaryDirectory() as d:
+            ws = Path(d) / "ws"
+            ws.mkdir()
+            ctx = ToolContext(workspace=ws, approval=ApprovalGate.allow_all())
+            client = _StubMCPClient()
+            handler = _make_handler(client, "srv", "read", 5.0, ["path"])
+            with self.assertRaises(SandboxViolation):
+                handler(ctx, {"path": "../outside.txt"})
+            self.assertEqual(client.calls, [], "越界调用不该到达 server")
+
+    def test_an_in_workspace_path_is_forwarded(self):
+        with tempfile.TemporaryDirectory() as d:
+            ws = Path(d) / "ws"
+            ws.mkdir()
+            ctx = ToolContext(workspace=ws, approval=ApprovalGate.allow_all())
+            client = _StubMCPClient()
+            handler = _make_handler(client, "srv", "read", 5.0, ["path"])
+            outcome = handler(ctx, {"path": "docs/a.md"})
+            self.assertTrue(outcome.ok, outcome.content)
+            self.assertEqual(len(client.calls), 1)
+
+    def test_undeclared_arguments_are_left_to_the_server(self):
+        """这是文档化的边界：客户端不知道哪些参数是路径，也不猜。"""
+        with tempfile.TemporaryDirectory() as d:
+            ws = Path(d) / "ws"
+            ws.mkdir()
+            ctx = ToolContext(workspace=ws, approval=ApprovalGate.allow_all())
+            client = _StubMCPClient()
+            handler = _make_handler(client, "srv", "read", 5.0, None)
+            handler(ctx, {"path": "../outside.txt"})
+            self.assertEqual(len(client.calls), 1)

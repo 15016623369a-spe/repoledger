@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from .approval import ApprovalPaused, Approvals, JournalApproval
+from .approval import ApprovalPaused, Approvals, JournalApproval, RecordingApproval
 from .compact import CompactPolicy, compact_if_needed
 from .context import (Assembled, Budget, assemble, deadline_exceeded,
                       estimate_messages_tokens)
@@ -48,6 +48,15 @@ def _now() -> str:
 
 def new_run_id() -> str:
     return datetime.now().strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(2)
+
+
+# 子 agent 树的硬性层级上限，独立于配置。
+#
+# 配置里的 max_subagent_depth 来自命令行；判定依据 ctx.depth 只来自 run/start。
+# 一旦这条传递链上任何一环被写坏（v1.0.0 就是这样：run() 恒传 0），配置上限会
+# 静默失效。这里再兜一层不读配置的常量，坏配置退化成一个明确的拒绝，
+# 而不是一路嵌套到文件系统报 ENAMETOOLONG 才停。
+MAX_SUBAGENT_DEPTH = 16
 
 
 @dataclass
@@ -110,7 +119,12 @@ class Harness:
 
     # ================================================================ 入口
     def run(self, task: str, *, run_id: str | None = None,
-            run_dir: Path | None = None) -> RunResult:
+            run_dir: Path | None = None, depth: int = 0) -> RunResult:
+        """起一个 run。depth 是它在子 agent 树里的层级：根为 0，子 agent 为父的 +1。
+
+        depth 必须写进 run/start，因为 _drive 只从日志重建状态。续跑时层级来自
+        日志而不是调用方——同一个 run 前后必须看到同一个上限。
+        """
         run_id = run_id or new_run_id()
         run_dir = Path(run_dir) if run_dir else Path(self.config.runs_root) / run_id
         session = Session(run_dir)
@@ -119,7 +133,7 @@ class Harness:
                 session.append(EventType.RUN_START, {
                     "task": task,
                     "system": self.config.system,
-                    "config": self.config.to_dict(self.provider.name, 0),
+                    "config": self.config.to_dict(self.provider.name, depth),
                     "started": _now(),
                 })
                 session.append(EventType.USER_INPUT, {"text": task}, turn=0)
@@ -329,8 +343,9 @@ class Harness:
 
             if resuming and not self._replay_safe(call):
                 self._append_synthetic(session, turn, raw, args=call.args, content=(
-                    f"进程中断后，{call.name} 依赖的外部会话（如浏览器页面）已经重置，"
-                    "这个调用没有重新执行。请先恢复需要的状态（例如重新打开页面）再继续。"))
+                    f"进程中断后，{call.name} 没有重新执行：它依赖的外部状态可能已重置，"
+                    "或者重放会产生外部副作用（写文件、推送、发请求）。请先用 read_file / "
+                    "list_dir 确认当前状态，不要假设它已经执行过。"))
                 i += 1
                 continue
 
@@ -398,7 +413,10 @@ class Harness:
 
         def run_one(call: ToolCall) -> tuple[Outcome | ApprovalPaused, float]:
             key = f"{response_seq}-{call.id}"
-            gate = JournalApproval(approvals, key) if approvals is not None else ctx.approval
+            # 异步：调度器写 request，人写 decision。
+            # 同步：这里包一层，让同一条审计路径也成立。
+            gate = (JournalApproval(approvals, key) if approvals is not None
+                    else RecordingApproval(ctx.session, ctx.approval, call_key=key))
             call_ctx = replace(ctx, call_key=key, approval=gate)
             started = time.perf_counter()
             try:
@@ -470,11 +488,17 @@ class Harness:
     # ================================================================ 子 agent
     def _spawn(self, parent: Session, ctx: ToolContext, task: str) -> Outcome:
         cfg = parent.config()
-        max_depth = int(cfg.get("max_subagent_depth") or 0)
+        configured = int(cfg.get("max_subagent_depth") or 0)
+        # 生效上限 = min(配置, 硬上限)。取 min 而不是并排两个判据，是为了不制造
+        # 第二个"配置说能、实际不能"的静默不一致——那正是要修的这个 bug 的形状。
+        max_depth = min(configured, MAX_SUBAGENT_DEPTH)
         if ctx.depth >= max_depth:
+            extra = "" if configured <= MAX_SUBAGENT_DEPTH else (
+                f"；配置为 {configured}，已按硬上限 {MAX_SUBAGENT_DEPTH} 收紧")
             return Outcome(ok=False, content=(
-                f"已达子 agent 深度上限（depth={ctx.depth}, max={max_depth}）。"
+                f"已达子 agent 深度上限（depth={ctx.depth}, max={max_depth}{extra}）。"
                 "请自己完成这个子任务，或把任务拆得更小后串行推进。"))
+        child_depth = ctx.depth + 1
 
         # id 由触发它的调用决定：父 run 续跑时重新执行同一个调用，会接上原来的子日志
         # 继续跑（子 agent 已经跑完就直接取回结论），而不是开新目录从头再来。
@@ -494,7 +518,8 @@ class Harness:
             budget=child_budget(Budget.from_config(cfg)),
             temperature=self.config.temperature,
             allow_bash=self.config.allow_bash,
-            max_subagent_depth=max_depth,   # 子树深度不变，靠判定拦住
+            # 子树沿用父的上限；真正的层级靠 run/start 里记录的 depth 传下去
+            max_subagent_depth=max_depth,
             preview_chars=self.config.preview_chars,
             compact_policy=self.config.compact_policy,
             max_parallel=self.config.max_parallel,
@@ -507,7 +532,7 @@ class Harness:
         started = time.monotonic()
         try:
             res = child.run(wrap_task(task, parent_task=parent.task()),
-                            run_id=sub_id, run_dir=child_dir)
+                            run_id=sub_id, run_dir=child_dir, depth=child_depth)
             answer = res.answer or "(子 agent 未返回结论)"
             ok = res.ok
         except SimulatedCrash:

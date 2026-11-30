@@ -158,3 +158,50 @@ class TestAsyncApproval(unittest.TestCase):
             second.communicate(timeout=10)
         self.assertEqual(sum(proc.returncode == 0 for proc in (first, second)), 1)
         self.assertEqual(len(self.events(EventType.APPROVAL_DECISION)), 1)
+
+
+class TestSyncApprovalIsRecorded(unittest.TestCase):
+    """README 说"把…人工审批写进追加式事件日志"。
+
+    这句话对异步模式成立（调度器写 request、人写 decision），对同步模式原本一条
+    都不写：决策只活在那一次调用的内存里，事后无法回答"这次写是谁批的"。
+    """
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.ws = self.root / "ws"
+        self.ws.mkdir()
+        self.runs = self.root / "runs"
+
+    def run_with(self, approval):
+        provider = scripted(tool_call("w1", "write_file", path="out.txt", content="hello"))
+        cfg = HarnessConfig(self.ws, self.runs)
+        res = Harness(provider=provider, config=cfg, approval=approval).run("写个文件", run_id="r")
+        with Session(self.runs / "r") as session:
+            events = list(session.events)
+        return res, events
+
+    def test_approved_write_leaves_a_matching_decision(self):
+        res, events = self.run_with(ApprovalGate.allow_all())
+        self.assertTrue(res.ok)
+        requests = [e for e in events if e.type == EventType.APPROVAL_REQUEST]
+        decisions = [e for e in events if e.type == EventType.APPROVAL_DECISION]
+        self.assertEqual(len(requests), 1, "同步审批也要写 request")
+        self.assertEqual(len(decisions), 1, "同步审批也要写 decision")
+        self.assertEqual(decisions[0].data["request_seq"], requests[0].seq,
+                         "决策必须指回它批的那条请求")
+        self.assertIs(decisions[0].data["approved"], True)
+        self.assertEqual(requests[0].data["tool"], "write")
+        self.assertTrue(requests[0].data["call_key"].endswith("-w1"),
+                        "审计要能从请求找回是哪个调用")
+        self.assertTrue((self.ws / "out.txt").exists())
+
+    def test_a_denied_write_is_recorded_as_denied(self):
+        # 拒绝是一次工具失败，不是 run 失败：模型会收到"未获批"并继续。
+        _, events = self.run_with(ApprovalGate())
+        decisions = [e for e in events if e.type == EventType.APPROVAL_DECISION]
+        self.assertEqual(len(decisions), 1)
+        self.assertIs(decisions[0].data["approved"], False)
+        self.assertFalse((self.ws / "out.txt").exists(), "拒绝之后不能有副作用")

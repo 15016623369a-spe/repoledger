@@ -16,8 +16,10 @@ from pathlib import Path
 from typing import Any, Callable, Protocol
 
 from .context import estimate_tokens
+from .fsutil import atomic_write_text, read_text_exact, sha256_text
 from .approval import ApprovalPaused
 from .sandbox import (MAX_READ_BYTES, ApprovalRequest, CommandVerdict, SandboxViolation,
+                       reject_hardlink,
                       check_command, is_binary, resolve_within, safe_read_text,
                       shell_env)
 
@@ -210,21 +212,30 @@ def _validate_args(spec: ToolSpec, args: dict[str, Any]) -> None:
 
 def _prune_maybe(outcome: Outcome, ctx: ToolContext,
                  preview_chars: int) -> Outcome:
+    """超过预览上限就截断，并把**完整原文落一份 artifact**。
+
+    落盘不再只针对被截断的结果：上下文层会把旧工具结果折叠成指针，指针要指得到
+    东西，就得保证每条结果都有落盘副本。没被截断的结果也存一份，代价是一个小文件，
+    收益是"折叠后仍可取回"这句话在每一条上成立。
+    """
+    artifact = outcome.artifact
+    if ctx.session is not None and artifact is None:
+        # 用调用标识命名：同一批并行调用会同时落盘，用 next_seq 命名会互相覆盖
+        artifact = ctx.session.write_artifact(ctx.call_key or ctx.session.log.next_seq,
+                                              outcome.content)
+
     if outcome.truncated or len(outcome.content) <= preview_chars:
-        return outcome
+        return Outcome(ok=outcome.ok, content=outcome.content, artifact=artifact,
+                       truncated=outcome.truncated, terminal=outcome.terminal)
+
     head = outcome.content[:HEAD_CHARS]
     tail = outcome.content[-TAIL_CHARS:]
     dropped = len(outcome.content) - HEAD_CHARS - TAIL_CHARS
-    artifact = None
-    if ctx.session is not None:
-        # 用调用标识命名：同一批并行调用会同时落盘，用 next_seq 命名会互相覆盖
-        art = ctx.session.write_artifact(ctx.call_key or ctx.session.log.next_seq,
-                                         outcome.content)
-        artifact = art
-        note = (f"\n\n[已截断 {dropped} 字符；完整结果: {art}，"
-                "可用 read_artifact 分段读取，或传 pattern 按正则搜索]")
-    else:
+    if artifact is None:
         note = f"\n\n[已截断 {dropped} 字符]"
+    else:
+        note = (f"\n\n[已截断 {dropped} 字符；完整结果: {artifact}，"
+                "可用 read_artifact 分段读取，或传 pattern 按正则搜索]")
     return Outcome(ok=outcome.ok, content=f"{head}\n\n…（中间 {dropped} 字符省略）…\n\n{tail}{note}",
                    artifact=artifact, truncated=True, terminal=outcome.terminal)
 
@@ -236,6 +247,7 @@ def _ok(content: str, **kw: Any) -> Outcome:
 
 def tool_read_file(ctx: ToolContext, args: dict[str, Any]) -> Outcome:
     path = resolve_within(ctx.root(), args["path"])
+    reject_hardlink(path)
     if not path.exists():
         raise ToolError(f"文件不存在: {args['path']}")
     if path.is_dir():
@@ -282,40 +294,76 @@ def _approved(ctx: ToolContext, req: ApprovalRequest) -> bool:
 
 def tool_write_file(ctx: ToolContext, args: dict[str, Any]) -> Outcome:
     path = resolve_within(ctx.root(), args["path"])
+    if path.exists():
+        reject_hardlink(path)
     content = args.get("content") or ""
     if not _approved(ctx, ApprovalRequest("write", str(path), "写文件")):
         raise FatalToolError(f"写入未获批: {path}")
-    path.parent.mkdir(parents=True, exist_ok=True)
     existed = path.exists()
-    path.write_text(content, encoding="utf-8")
+    atomic_write_text(path, content)
     return _ok(f"{'已覆盖' if existed else '已创建'} {path.relative_to(ctx.root())}"
-               f"（{len(content)} 字符, {len(content.splitlines())} 行）")
+               f"（{len(content)} 字符, {len(content.splitlines())} 行，原子替换）")
 
 
 def tool_edit_file(ctx: ToolContext, args: dict[str, Any]) -> Outcome:
+    """按前像/后像与调用指纹定义"编辑成功"。
+
+    旧实现用一个内容推断当幂等判据：只要 new_string 已在文件里、且把 new 抹掉
+    之后 old 不再出现，就报"已应用"。它在至少四种输入上会静默给出错结果——
+    old 拼错而 new 恰好已存在（假成功）、old 与 new 重叠（如 aaaa / aaa→aa，
+    静默不动）、空 old（整文件被插花）、CRLF 文件（整文件换行符被改成 LF）。
+
+    现在的判据是可观察的：
+
+    - **没有空 old**：空串替换一定是调用方的错，直接拒绝，不做任何写入。
+    - **不猜"是否已经做过"**：重放只认调用身份（call_key）+ 文件指纹（sha256）。
+      两者都对上，才是本次运行已经写过的同一份后像；文件被别人改过就退回正常流程。
+    - **成功由回读定义**：写完重新读盘，与预期逐字节比较，不一致就报错。
+    """
     path = resolve_within(ctx.root(), args["path"])
     if not path.exists():
         raise ToolError(f"文件不存在: {args['path']}")
-    old = args["old_string"]
+    reject_hardlink(path)
+
+    old = args.get("old_string")
     new = args.get("new_string") or ""
-    text = path.read_text(encoding="utf-8")
+    if not isinstance(old, str) or old == "":
+        raise ToolError("old_string 不能为空：空串会被插到每个字符之间，把文件写坏")
+    replace_all = bool(args.get("replace_all"))
+
+    text = read_text_exact(path)
+    relative = str(path.relative_to(ctx.root()))
+
+    # 续跑重放：只认调用身份与后像指纹，不从内容反推做过什么。
+    before = sha256_text(text)
+    if ctx.session is not None:
+        done = ctx.session.applied_edit(ctx.call_key, relative, before)
+        if done is not None:
+            return _ok(f"{relative} 已处于这条编辑的目标状态（未重复写入）")
+
     count = text.count(old)
-    # 幂等：续跑时可能重新执行一次已经生效的编辑。判断依据是「new 已在文件里，且
-    # 除了 new 内部之外不再有单独的 old」。只看 count 不够：new 包含 old 时
-    # （如 foo → foo bar），重放会再替换一次变成 foo bar bar。
-    # 删除型编辑（new 为空）无法从文件内容判断是否做过，不走这条。
-    if new and new != old and new in text and text.replace(new, "\0").count(old) == 0:
-        return _ok(f"{path.relative_to(ctx.root())} 已是目标内容（new_string 已存在，"
-                   "old_string 不再单独出现），未修改")
     if count == 0:
-        raise ToolError("未找到要替换的原文（注意缩进与换行必须完全一致）")
-    if count > 1 and not args.get("replace_all"):
+        raise ToolError("未找到要替换的原文（old_string 未命中；缩进与换行必须完全一致）")
+    if count > 1 and not replace_all:
         raise ToolError(f"原文出现 {count} 次，请提供更长的唯一上下文，或设置 replace_all=true")
     if not _approved(ctx, ApprovalRequest("write", str(path), "编辑文件")):
         raise FatalToolError(f"编辑未获批: {path}")
-    path.write_text(text.replace(old, new) if args.get("replace_all")
-                    else text.replace(old, new, 1), encoding="utf-8")
-    return _ok(f"已编辑 {path.relative_to(ctx.root())}（替换 {count if args.get('replace_all') else 1} 处）")
+
+    expected = text.replace(old, new) if replace_all else text.replace(old, new, 1)
+
+    # 先记意图、再落盘。反过来做的话，"写完了但没来得及记录"这个窗口会让重放
+    # 找不到 old_string 而报错；先记录则两种情况都由回读与指纹覆盖。
+    if ctx.session is not None and ctx.call_key:
+        ctx.session.record_edit(ctx.call_key, relative, before, sha256_text(expected))
+
+    atomic_write_text(path, expected)
+
+    if read_text_exact(path) != expected:
+        raise ToolError(
+            "写入后回读与预期不一致：文件在写入期间被外部改动。请重新 read_file 确认再改。")
+
+    replaced = count if replace_all else 1
+    return _ok(f"已编辑 {relative}（替换 {replaced} 处，回读校验通过）")
 
 
 def tool_grep(ctx: ToolContext, args: dict[str, Any]) -> Outcome:
@@ -472,7 +520,7 @@ def default_registry(*, allow_bash: bool = True) -> ToolRegistry:
             {"type": "object", "properties": {
                 "command": {"type": "string"},
                 "timeout_s": {"type": "integer"},
-            }, "required": ["command"]}, tool_bash))
+            }, "required": ["command"]}, tool_bash, replay_safe=False))
 
     reg.register(ToolSpec(
         "spawn_subagent", "派一个子 agent 去完成独立子任务。子 agent 有独立上下文，只返回结构化结论。",

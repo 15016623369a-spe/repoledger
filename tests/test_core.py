@@ -12,7 +12,7 @@ from agent.context import Budget, assemble, estimate_messages_tokens, estimate_t
 from agent.events import EventType
 from agent.llm import (LLMResponse, ProtocolCheckingProvider, ScriptedProvider,
                        SimulatedCrash, tool_call)
-from agent.loop import Harness, HarnessConfig, DEFAULT_SYSTEM
+from agent.loop import Harness, HarnessConfig, DEFAULT_SYSTEM, MAX_SUBAGENT_DEPTH
 from agent.sandbox import ApprovalGate, SandboxViolation, check_command, resolve_within
 from agent.session import Session, derive_messages
 from agent.tools import ToolCall, ToolRegistry, default_registry
@@ -361,8 +361,15 @@ class TestSubagent(unittest.TestCase):
             self.assertTrue((sub_dir / "events.jsonl").exists())
             # 父上下文只多了一条工具结果，看不到子 agent 内部细节
             sub_session = Session(sub_dir)
+            # 旧写法是 `parent_text.split("finish")[0][:0] or ""`——`[:0]` 把字符串
+            # 截成空串，这条断言恒真。要看的是"父上下文里没有子 agent 的内部工具调用"，
+            # 而 system prompt 本身就会提到 list_dir，所以只检查 tool 结果。
             parent_text = json.dumps(s.messages(), ensure_ascii=False)
-            self.assertNotIn("list_dir", parent_text.split("finish")[0][:0] or "")
+            parent_tools = json.dumps(
+                [m for m in s.messages() if m.get("role") == "tool"], ensure_ascii=False)
+            self.assertNotIn("list_dir", parent_tools)
+            self.assertIn("list_dir", json.dumps(sub_session.messages(), ensure_ascii=False),
+                          "子日志里应该有它，否则这条断言是空的")
             self.assertIn("子结论：共 0 个", parent_text)
             self.assertGreater(len(sub_session.events), 3)
             sub_session.close()
@@ -382,6 +389,74 @@ class TestSubagent(unittest.TestCase):
             s = Session(res.run_dir)
             results = [e for e in s.events if e.type == EventType.TOOL_RESULT]
             self.assertIn("深度上限", results[0].data["content"])
+            s.close()
+
+    def test_depth_reaches_child_and_blocks_nested_spawn(self):
+        """max_subagent_depth=1：根能派一个子 agent，子 agent 不能再往下派。
+
+        这条守的是 v1.0.0 的缺陷：run() 把 depth 硬编码成 0，而 _drive 只从日志
+        读 depth，于是每一层的 ctx.depth 都是 0，`ctx.depth >= max_depth` 永远不
+        成立，--max-depth 是个摆设。测试必须真的走到第二层才能发现它。
+        """
+        parent_script = [
+            LLMResponse(tool_calls=[tool_call("s1", "spawn_subagent", task="子任务")]),
+            LLMResponse(tool_calls=[tool_call("s2", "finish", answer="父完成")]),
+        ]
+        child_script = [
+            LLMResponse(tool_calls=[tool_call("k1", "spawn_subagent", task="孙任务")]),
+            LLMResponse(tool_calls=[tool_call("k2", "finish", answer="子完成")]),
+        ]
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            h = make_harness(tmp, ScriptedProvider(parent_script),
+                             provider_factory=lambda: ScriptedProvider(list(child_script)))
+            res = h.run("测两层深度")
+            self.assertTrue(res.ok)
+
+            s = Session(res.run_dir)
+            spawns = [e for e in s.events if e.type == EventType.SUBAGENT_SPAWN]
+            self.assertEqual(len(spawns), 1)
+            # 父在 depth=0 派生的子 agent 记录为 depth=1，而不是误导性的固定值
+            self.assertEqual(spawns[0].data["depth"], 1)
+            sub_id = spawns[0].data["sub_id"]
+            s.close()
+
+            sub_dir = res.run_dir / "subagents" / sub_id
+            sub = Session(sub_dir)
+            # 子 agent 的 run/start 必须记录真实层级——这才是 _drive 读到的数
+            self.assertEqual(sub.config().get("depth"), 1)
+            refused = [e for e in sub.events
+                       if e.type == EventType.TOOL_RESULT
+                       and "深度上限" in str(e.data.get("content"))]
+            self.assertEqual(len(refused), 1, "第二层派生必须被拦")
+            self.assertIn("depth=1", refused[0].data["content"])
+            sub.close()
+
+            # 没有孙 agent 目录：被拦的派生不该留下副作用
+            children = sorted(p.name for p in (res.run_dir / "subagents").iterdir())
+            self.assertEqual(children, [sub_id])
+
+    def test_hard_cap_clamps_configured_depth(self):
+        """配置上限高于硬上限时按 min() 收紧，并把这个收紧写进拒绝信息。
+
+        不做这条 min() 的话，硬上限会变成第二个"配置说能、实际不能"的静默不一致
+        ——也就是这次要修的 bug 换了个位置重新出现。
+        """
+        script = [
+            LLMResponse(tool_calls=[tool_call("s1", "spawn_subagent", task="再来一层")]),
+            LLMResponse(tool_calls=[tool_call("s2", "finish", answer="被拦")]),
+        ]
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            h = make_harness(tmp, ScriptedProvider(script),
+                             depth=MAX_SUBAGENT_DEPTH + 8)
+            res = h.run("测硬上限", depth=MAX_SUBAGENT_DEPTH)
+            self.assertTrue(res.ok)
+            s = Session(res.run_dir)
+            results = [e for e in s.events if e.type == EventType.TOOL_RESULT]
+            content = results[0].data["content"]
+            self.assertIn(f"max={MAX_SUBAGENT_DEPTH}", content)
+            self.assertIn("按硬上限", content)
             s.close()
 
 
