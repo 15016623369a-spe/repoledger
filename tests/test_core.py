@@ -361,8 +361,15 @@ class TestSubagent(unittest.TestCase):
             self.assertTrue((sub_dir / "events.jsonl").exists())
             # 父上下文只多了一条工具结果，看不到子 agent 内部细节
             sub_session = Session(sub_dir)
+            # 旧写法是 `parent_text.split("finish")[0][:0] or ""`——`[:0]` 把字符串
+            # 截成空串，这条断言恒真。要看的是"父上下文里没有子 agent 的内部工具调用"，
+            # 而 system prompt 本身就会提到 list_dir，所以只检查 tool 结果。
             parent_text = json.dumps(s.messages(), ensure_ascii=False)
-            self.assertNotIn("list_dir", parent_text.split("finish")[0][:0] or "")
+            parent_tools = json.dumps(
+                [m for m in s.messages() if m.get("role") == "tool"], ensure_ascii=False)
+            self.assertNotIn("list_dir", parent_tools)
+            self.assertIn("list_dir", json.dumps(sub_session.messages(), ensure_ascii=False),
+                          "子日志里应该有它，否则这条断言是空的")
             self.assertIn("子结论：共 0 个", parent_text)
             self.assertGreater(len(sub_session.events), 3)
             sub_session.close()
